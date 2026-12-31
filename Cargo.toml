@@ -29,7 +29,7 @@ flume = { version = "0.12", default-features = false } # channel between threads
 if-addrs = { version = "0.15", features = ["link-local"] } # get local IP addresses
 log = { version = "0.4", optional = true }             # logging
 mio = { version = "1.2", features = ["os-poll", "net"] }  # select/poll sockets
-socket2 = { version = "0.6", features = ["all"] }      # socket APIs
+socket2 = { version = "0.6.3", features = ["all"] }    # socket APIs and interface binding
 socket-pktinfo = "0.4.0"
 # support for serde's deserialize/serialize traits
 serde = { version = "1.0.228", features = ["derive"], optional = true }

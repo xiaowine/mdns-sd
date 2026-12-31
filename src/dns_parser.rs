@@ -1460,7 +1460,7 @@ impl DnsOutPacket {
     }
 
     /// True if nothing has been written into this packet yet.
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.question_count == 0
             && self.answer_count == 0
             && self.auth_count == 0
@@ -2123,6 +2123,12 @@ impl DnsOutgoing {
         self.questions.push(q);
     }
 
+    pub(crate) fn add_unicast_question(&mut self, name: &str, qtype: RRType) {
+        self.questions.push(DnsQuestion {
+            entry: DnsEntry::new(name.to_owned(), qtype, CLASS_IN | CLASS_UNICAST_RESPONSE),
+        });
+    }
+
     /// Echo an incoming question with its original class and QU bit.
     pub(crate) fn add_question_from(&mut self, question: &DnsQuestion) {
         self.questions.push(question.clone());
@@ -2371,6 +2377,13 @@ impl DnsIncoming {
 
     pub const fn is_response(&self) -> bool {
         (self.flags & FLAGS_QR_MASK) == FLAGS_QR_RESPONSE
+    }
+
+    /// Only complete standard answers with RCODE NoError can finish a one-shot lookup.
+    pub(crate) fn is_complete_answer(&self) -> bool {
+        const OPCODE: u16 = 0x7800;
+        const RCODE: u16 = 0x000f;
+        self.is_response() && self.flags & (OPCODE | FLAGS_TC | RCODE) == 0
     }
 
     fn read_header(&mut self) -> Result<()> {

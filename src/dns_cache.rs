@@ -5,7 +5,7 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, trace};
 use crate::{
-    dns_parser::{DnsAddress, DnsPointer, DnsRecordBox, DnsSrv, InterfaceId, RRType},
+    dns_parser::{DnsAddress, DnsPointer, DnsRecordBox, DnsRecordExt, DnsSrv, InterfaceId, RRType},
     service_info::{split_sub_domain, MyIntf},
     ScopedIp,
 };
@@ -48,6 +48,16 @@ pub(crate) struct RemovalResult {
 pub(crate) struct DnsRecordIntf {
     pub(crate) record: DnsRecordBox,
     pub(crate) src_intf: InterfaceId,
+}
+
+impl DnsRecordIntf {
+    // Caller has already selected the owner name and interface. Cache flush is
+    // an instruction on receipt, not part of RR identity (RFC 6762 §10.2).
+    pub(crate) fn same_data(&self, incoming: &dyn DnsRecordExt) -> bool {
+        self.record.get_type() == incoming.get_type()
+            && self.record.get_class() == incoming.get_class()
+            && self.record.rrdata_match(incoming)
+    }
 }
 
 /// A cache for all types of DNS records.
@@ -354,12 +364,16 @@ impl DnsCache {
         let (idx, updated) = match record_vec
             .iter_mut()
             .enumerate()
-            .find(|(_idx, r)| r.src_intf == src_intf && r.record.matches(incoming.as_ref()))
+            .find(|(_idx, r)| r.src_intf == src_intf && r.same_data(incoming.as_ref()))
         {
             Some((i, r)) => {
                 // It is possible that this record was just updated in cache_flush
                 // processing. That's okay. We can still reset here.
-                r.record.reset_ttl(incoming.as_ref());
+                if r.record.get_cache_flush() == incoming.get_cache_flush() {
+                    r.record.reset_ttl(incoming.as_ref());
+                } else {
+                    r.record = incoming;
+                }
                 (i, false)
             }
             None => {

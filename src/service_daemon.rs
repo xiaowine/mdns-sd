@@ -1,5 +1,7 @@
 //! Service daemon for mDNS Service Discovery.
 
+mod directed;
+
 // How DNS-based Service Discovery works in a nutshell:
 //
 // (excerpt from RFC 6763)
@@ -799,6 +801,27 @@ impl ServiceDaemon {
         Ok(receiver)
     }
 
+    /// Sends a one-shot PTR question directly to an on-link host (RFC 6762 section 5.5).
+    /// Start a browse for the same service first. Matching replies from the daemon's
+    /// configured port update the normal browse cache and produce ordinary service
+    /// events. The daemon uses an ephemeral port and requests a unicast response.
+    ///
+    /// Success means the request was queued. Duplicate in-flight requests and fresh
+    /// cached services are skipped. A timeout leaves the browse running. Local send
+    /// errors are reported to [`Self::monitor`]. See also
+    /// [`BrowseOptions::with_direct_address_match`].
+    pub fn query_unicast(&self, service_type: &str, target: IpAddr, interface: u32) -> Result<()> {
+        check_domain_suffix(service_type)?;
+        if target.is_unspecified() || target.is_multicast() || target == Ipv4Addr::BROADCAST {
+            return Err(e_fmt!("directed queries require a unicast address"));
+        }
+        self.send_cmd(Command::QueryUnicast(
+            service_type.to_owned(),
+            target,
+            interface,
+        ))
+    }
+
     /// Shuts down the daemon thread and returns a channel to receive the status.
     ///
     /// # Errors
@@ -1327,6 +1350,7 @@ struct Zeroconf {
     dns_registry_map: HashMap<u32, DnsRegistry>,
 
     query_monitors: Vec<(String, Sender<QueryEvent>)>,
+    directed: directed::Queries,
 
     /// Active "Browse" commands.
     service_queriers: HashMap<String, Sender<ServiceEvent>>, // <ty_domain, channel::sender>
@@ -1709,6 +1733,7 @@ impl Zeroconf {
             dns_registry_map,
             hostname_resolvers: HashMap::new(),
             query_monitors: Vec::new(),
+            directed: directed::Queries::default(),
             service_queriers: HashMap::new(),
             browse_options: HashMap::new(),
             retransmissions: Vec::new(),
@@ -1765,6 +1790,7 @@ impl Zeroconf {
     }
 
     fn remove_service_subscription(&mut self, ty_domain: &str) -> Option<Sender<ServiceEvent>> {
+        self.directed.cancel(ty_domain);
         let sender = self.service_queriers.remove(ty_domain);
         self.browse_options.remove(ty_domain);
         self.clear_service_retransmissions(ty_domain);
@@ -1939,6 +1965,8 @@ impl Zeroconf {
 
         // 5. Drop any pending delayed responses
         self.delayed_responses.clear();
+        self.directed.clear(self.poller.registry());
+        self.query_monitors.clear();
 
         debug!("Cleanup completed");
     }
@@ -1998,6 +2026,7 @@ impl Zeroconf {
 
             // Remove the timers if already passed.
             self.pop_timers_till(now);
+            self.directed.expire(now);
 
             // Remove hostname resolvers with expired timeouts.
             self.expire_hostname_resolvers(now);
@@ -2542,6 +2571,8 @@ impl Zeroconf {
 
         if my_intf.addrs.remove(&intf.addr) {
             ip_removed = true;
+            self.directed
+                .remove_address(self.poller.registry(), if_index, intf.ip());
 
             match intf.addr.ip() {
                 IpAddr::V4(ipv4) => {
@@ -3501,6 +3532,11 @@ impl Zeroconf {
             if ev.token().0 == WAKER_EVENT_KEY {
                 // Nothing to read. Wakeups coalesce, and the command queue
                 // is drained after this function returns.
+                continue;
+            }
+
+            if !matches!(ev.token().0, IPV4_SOCK_EVENT_KEY | IPV6_SOCK_EVENT_KEY) {
+                self.read_directed(ev.token());
                 continue;
             }
 
@@ -4468,6 +4504,12 @@ impl Zeroconf {
                 self.monitors.push(resp_s);
             }
 
+            Command::QueryUnicast(service, target, interface) => {
+                if let Err(err) = self.send_directed(service, target, interface) {
+                    self.notify_monitors(DaemonEvent::Error(err));
+                }
+            }
+
             Command::MonitorQueries(service, sender) => {
                 self.query_monitors.retain(|(_, tx)| !tx.is_disconnected());
                 self.query_monitors.push((service, sender));
@@ -4580,6 +4622,7 @@ impl Zeroconf {
                 );
                 return;
             }
+            self.directed.cancel(&ty);
             self.clear_service_retransmissions(&ty);
             // Binds a `listener` to querying mDNS domain type `ty`.
             //
@@ -5384,12 +5427,21 @@ fn answer_hostname_question(
 #[non_exhaustive]
 pub struct BrowseOptions {
     live_subtypes: bool,
+    direct_address_match: bool,
 }
 
 impl BrowseOptions {
     /// Creates the default options.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Require a directed reply to include an SRV target with an address matching
+    /// the queried peer. Defaults to false to allow proxy responders. This only
+    /// affects [`ServiceDaemon::query_unicast`], never multicast browsing.
+    pub fn with_direct_address_match(mut self, enable: bool) -> Self {
+        self.direct_address_match = enable;
+        self
     }
 
     /// Sets whether to report the subtypes of each instance. Default is `false`.
@@ -5566,6 +5618,7 @@ enum Command {
     /// Monitor noticeable events in the daemon.
     Monitor(Sender<DaemonEvent>),
     MonitorQueries(String, Sender<QueryEvent>),
+    QueryUnicast(String, IpAddr, u32),
 
     SetOption(DaemonOption),
 
@@ -5593,6 +5646,7 @@ impl fmt::Display for Command {
             Self::GetMetrics(_) => write!(f, "Command GetMetrics"),
             Self::Monitor(_) => write!(f, "Command Monitor"),
             Self::MonitorQueries(..) => write!(f, "Command MonitorQueries"),
+            Self::QueryUnicast(..) => write!(f, "Command QueryUnicast"),
             Self::Register(_) => write!(f, "Command Register"),
             Self::RegisterResend(_, _) => write!(f, "Command RegisterResend"),
             Self::SetOption(_) => write!(f, "Command SetOption"),
@@ -6510,13 +6564,14 @@ mod tests {
 
     /// Builds a daemon on a private port. `Zeroconf::new` joins the mDNS group on
     /// every host interface, loopback included.
-    fn new_test_zeroconf() -> super::Zeroconf {
+    pub(super) fn new_test_zeroconf() -> super::Zeroconf {
         let (daemon, _receiver) = new_test_zeroconf_with_receiver();
         daemon
     }
 
     /// Same setup as [`new_test_zeroconf`], plus the command receiver.
-    fn new_test_zeroconf_with_receiver() -> (super::Zeroconf, flume::Receiver<super::Command>) {
+    pub(super) fn new_test_zeroconf_with_receiver(
+    ) -> (super::Zeroconf, flume::Receiver<super::Command>) {
         let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
             .local_addr()
