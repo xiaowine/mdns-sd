@@ -440,6 +440,7 @@ const WAKER_EVENT_KEY: usize = usize::MAX - 1;
 /// This struct provides a handle and an API to the daemon. It is cloneable.
 #[derive(Clone)]
 pub struct ServiceDaemon {
+    ipv4_publication_only: bool,
     /// Sender handle of the channel to the daemon.
     sender: Sender<Command>,
 
@@ -519,6 +520,17 @@ impl ServiceDaemon {
     /// See [`new`](Self::new) for the set of OS-level failures that may surface
     /// here, including failing to bind both multicast sockets to `port`.
     pub fn new_with_port(port: u16) -> Result<Self> {
+        Self::start(port, false)
+    }
+
+    /// Browse and monitor questions on both families, but only probe, announce
+    /// and answer on IPv4. Registrations must use explicit IPv4 addresses.
+    /// Initialization errors are the same as for [`Self::new`].
+    pub fn new_with_ipv4_publication() -> Result<Self> {
+        Self::start(MDNS_PORT, true)
+    }
+
+    fn start(port: u16, ipv4_publication_only: bool) -> Result<Self> {
         let poller = Poll::new().map_err(|e| e_fmt!("failed to create mio Poll: {e}"))?;
         // Created before the thread starts so a registration failure is
         // reported here, and so a command queued during startup is already
@@ -545,12 +557,17 @@ impl ServiceDaemon {
         thread::Builder::new()
             .name("mDNS_daemon".to_string())
             .spawn(move || {
-                let zc = Zeroconf::new(thread_waker, poller, sockets, port, cmd_sender);
+                let mut zc = Zeroconf::new(thread_waker, poller, sockets, port, cmd_sender);
+                zc.ipv4_publication_only = ipv4_publication_only;
                 Self::daemon_thread(zc, receiver)
             })
             .map_err(|e| e_fmt!("thread builder failed to spawn: {}", e))?;
 
-        Ok(Self { sender, waker })
+        Ok(Self {
+            sender,
+            waker,
+            ipv4_publication_only,
+        })
     }
 
     /// Enqueues `cmd`, then wakes the daemon poller.
@@ -751,6 +768,13 @@ impl ServiceDaemon {
     ///
     /// Returns [`Error::DaemonShutdown`] if the daemon thread has already exited.
     pub fn register(&self, service_info: ServiceInfo) -> Result<()> {
+        if self.ipv4_publication_only
+            && (service_info.is_addr_auto()
+                || service_info.get_addresses().is_empty()
+                || service_info.get_addresses().iter().any(IpAddr::is_ipv6))
+        {
+            return Err(e_fmt!("registration requires explicit IPv4 addresses"));
+        }
         check_service_name(service_info.get_fullname())?;
         check_instance_label_length(service_info.get_fullname())?;
         check_hostname(service_info.get_hostname())?;
@@ -1327,6 +1351,7 @@ struct MaxPacketSizeSelection {
 
 /// A struct holding the state. It was inspired by `zeroconf` package in Python.
 struct Zeroconf {
+    ipv4_publication_only: bool,
     /// The mDNS port number to use for socket binding.
     /// Typically MDNS_PORT (5353), but can be customized for development/testing.
     port: u16,
@@ -1729,6 +1754,7 @@ impl Zeroconf {
             ipv4_sock,
             ipv6_sock,
             my_services: HashMap::new(),
+            ipv4_publication_only: false,
             cache: DnsCache::new(),
             dns_registry_map,
             hostname_resolvers: HashMap::new(),
@@ -2902,7 +2928,8 @@ impl Zeroconf {
                         invalid_intf_addrs.insert(intf_addr);
                     }
                 }
-                if let Some(sock) = self.ipv6_sock.as_mut() {
+                // Probe authorities include the proposed TXT, SRV and A records.
+                if let (false, Some(sock)) = (self.ipv4_publication_only, &self.ipv6_sock) {
                     if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
                         send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
                     {
@@ -4082,6 +4109,11 @@ impl Zeroconf {
         // See https://datatracker.ietf.org/doc/html/rfc6763#section-9
         const META_QUERY: &str = "_services._dns-sd._udp.local.";
 
+        // Query monitors have already received the question. Guard even host
+        // and meta queries, which can otherwise return IPv4 records over IPv6.
+        if self.ipv4_publication_only && !is_ipv4 {
+            return (out, delayed);
+        }
         let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) else {
             debug!(
                 "build_query_response: missing dns registry for intf {}",
@@ -4798,8 +4830,17 @@ impl Zeroconf {
                     self.add_timer(t);
                 }
 
+                self.retransmissions.retain(|r| {
+                    !matches!(&r.command, Command::RegisterResend(name, _) if name.eq_ignore_ascii_case(&fullname))
+                });
                 for dns_registry in self.dns_registry_map.values_mut() {
-                    dns_registry.forget_announced_service(&fullname);
+                    if self.my_services.is_empty() {
+                        // Browsing can outlive publication. Stop probing the
+                        // withdrawn records and release their name reservations.
+                        *dns_registry = DnsRegistry::new();
+                    } else {
+                        dns_registry.forget_announced_service(&fullname);
+                    }
                 }
 
                 self.increase_counter(Counter::Unregister, 1);
@@ -6716,6 +6757,7 @@ mod tests {
         let (sender, receiver) = flume::bounded(1);
         let daemon = ServiceDaemon {
             sender,
+            ipv4_publication_only: false,
             waker: waker.clone(),
         };
 
@@ -7227,6 +7269,7 @@ mod tests {
             "a service that was never announced must not send goodbyes"
         );
 
+        assert!(daemon.dns_registry_map[&index].probing.is_empty());
         // Unregistered after the announcement: goodbyes go out as before.
         let fullname = register(&mut daemon, "announced");
         for probe in daemon
@@ -10975,6 +11018,56 @@ mod tests {
         daemon.my_intfs.retain(|key, _| *key == index);
         daemon.dns_registry_map.retain(|key, _| *key == index);
         (daemon, index)
+    }
+
+    #[test]
+    fn ipv4_publication_keeps_ipv6_questions_visible_without_replying() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        daemon.ipv4_publication_only = true;
+        let ty = "_negative-test._tcp.local.";
+        register_negative_answer_test_service(
+            &mut daemon,
+            index,
+            "test",
+            Ipv4Addr::LOCALHOST.into(),
+        );
+        let (tx, rx) = flume::bounded(1);
+        daemon.query_monitors.push((ty.into(), tx));
+        let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
+        out.add_question(ty, RRType::PTR);
+        out.add_question("negative.local.", RRType::A);
+        out.add_question("_services._dns-sd._udp.local.", RRType::PTR);
+        let packet = out.to_data_on_wire(MAX_PKT_DEFAULT, false).remove(0);
+        let msg = DnsIncoming::new(
+            packet,
+            InterfaceId {
+                name: "test".into(),
+                index,
+            },
+        )
+        .unwrap();
+        assert!(
+            daemon
+                .build_query_response(&msg, index, true, true)
+                .0
+                .answers_count()
+                > 0
+        );
+        assert_eq!(
+            daemon
+                .build_query_response(&msg, index, false, true)
+                .0
+                .answers_count(),
+            0
+        );
+        daemon.handle_query(
+            msg,
+            index,
+            "[::1]:5353".parse().unwrap(),
+            "ff02::fb".parse().unwrap(),
+        );
+        assert_eq!(rx.try_recv().unwrap().interface, index);
+        assert!(daemon.delayed_responses.is_empty());
     }
 
     fn register_negative_answer_test_service(

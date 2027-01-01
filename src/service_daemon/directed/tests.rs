@@ -398,6 +398,7 @@ fn public_query_uses_the_browse_channel_and_releases_its_port() {
         let intf = InterfaceId::from(&zc.my_intfs[&index]);
         let daemon = ServiceDaemon {
             sender: zc.cmd_sender.clone(),
+            ipv4_publication_only: zc.ipv4_publication_only,
             waker: zc.waker.clone(),
         };
         ready.send((daemon, intf)).unwrap();
