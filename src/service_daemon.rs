@@ -1,6 +1,7 @@
 //! Service daemon for mDNS Service Discovery.
 
 mod directed;
+mod unicast;
 
 // How DNS-based Service Discovery works in a nutshell:
 //
@@ -1635,7 +1636,6 @@ fn new_multicast_socket(addr: SocketAddr) -> Result<MyUdpSocket> {
     // Per RFC 6762 section 11:
     // "All Multicast DNS responses (including responses sent via unicast) SHOULD
     // be sent with IP TTL set to 255."
-    // Here we set the TTL to 255 for multicast as we don't support unicast yet.
     let ttl_result = match addr {
         SocketAddr::V4(_) => sock.set_multicast_ttl_v4(255),
         SocketAddr::V6(_) => sock.set_multicast_hops_v6(255),
@@ -1644,8 +1644,17 @@ fn new_multicast_socket(addr: SocketAddr) -> Result<MyUdpSocket> {
         debug!("failed to set multicast TTL on {addr}: {e}");
     }
 
-    // This clones the socket.
-    MyUdpSocket::new(sock).map_err(|e| e_fmt!("create MyUdpSocket for {}: {}", addr, e))
+    let socket =
+        MyUdpSocket::new(sock).map_err(|e| e_fmt!("create MyUdpSocket for {}: {}", addr, e))?;
+    let sender = socket2::SockRef::from(&socket.mio);
+    let result = match addr {
+        SocketAddr::V4(_) => sender.set_ttl_v4(255),
+        SocketAddr::V6(_) => sender.set_unicast_hops_v6(255),
+    };
+    if let Err(e) = result {
+        debug!("failed to set unicast hop limit: {:?}", e.kind());
+    }
+    Ok(socket)
 }
 
 /// The IPv4 and IPv6 multicast sockets of a daemon, or why each failed.
@@ -2923,7 +2932,7 @@ impl Zeroconf {
                 trace!("sending out probing of questions: {:?}", out.questions());
                 if let Some(sock) = self.ipv4_sock.as_mut() {
                     if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                        send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
+                        send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None)
                     {
                         invalid_intf_addrs.insert(intf_addr);
                     }
@@ -2931,7 +2940,7 @@ impl Zeroconf {
                 // Probe authorities include the proposed TXT, SRV and A records.
                 if let (false, Some(sock)) = (self.ipv4_publication_only, &self.ipv6_sock) {
                     if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                        send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
+                        send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None)
                     {
                         invalid_intf_addrs.insert(intf_addr);
                     }
@@ -3076,7 +3085,7 @@ impl Zeroconf {
         }
 
         // Only (at most) one packet is expected to be sent out.
-        let sent_vec = match send_dns_outgoing(&out, intf, sock, self.port, None, None) {
+        let sent_vec = match send_dns_outgoing(&out, intf, sock, self.port, None) {
             Ok(sent_vec) => sent_vec,
             Err(InternalError::IntfAddrInvalid(intf_addr)) => {
                 let invalid_intf_addrs = HashSet::from([intf_addr]);
@@ -3148,14 +3157,14 @@ impl Zeroconf {
         let mut invalid_intf_addrs = HashSet::new();
         if let Some(sock) = self.ipv4_sock.as_ref() {
             if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
+                send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None)
             {
                 invalid_intf_addrs.insert(intf_addr);
             }
         }
         if let Some(sock) = self.ipv6_sock.as_ref() {
             if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
+                send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None)
             {
                 invalid_intf_addrs.insert(intf_addr);
             }
@@ -3175,14 +3184,14 @@ impl Zeroconf {
 
             if let Some(sock) = self.ipv4_sock.as_ref() {
                 if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                    send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
+                    send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None)
                 {
                     invalid_intf_addrs.insert(intf_addr);
                 }
             }
             if let Some(sock) = self.ipv6_sock.as_ref() {
                 if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                    send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
+                    send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None)
                 {
                     invalid_intf_addrs.insert(intf_addr);
                 }
@@ -4083,7 +4092,7 @@ impl Zeroconf {
         }
 
         if out.answers_count() > 0 {
-            self.send_response(&mut out, &msg, if_index, querier_addr);
+            self.send_response(&mut out, &msg, if_index, querier_addr, dst);
         }
 
         self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
@@ -4253,6 +4262,7 @@ impl Zeroconf {
         msg: &DnsIncoming,
         if_index: u32,
         querier_addr: SocketAddr,
+        dst: IpAddr,
     ) {
         let querier_ip = querier_addr.ip();
         let is_ipv4 = querier_ip.is_ipv4();
@@ -4272,13 +4282,6 @@ impl Zeroconf {
 
         out.set_id(msg.id());
 
-        // Pick a source IfAddr on `intf` whose subnet contains the querier's IP.
-        // It's OK if it's None, `send_dns_outgoing` will then pick one address.
-        let matched_source = intf
-            .addrs
-            .iter()
-            .find(|if_addr| valid_ip_on_intf(&querier_ip, if_addr));
-
         // RFC 6762 §6.7 (Legacy Unicast Responses): if the querier's source
         // port differs from ours, it's a one-shot legacy querier (e.g. Android's
         // getaddrinfo, iOS resolver fallback). The response MUST be unicast
@@ -4287,56 +4290,56 @@ impl Zeroconf {
         // responses must also echo the question section, clear the
         // cache-flush bit (legacy resolvers don't understand it), and cap
         // record TTLs to 10 seconds (see update_records_for_legacy_unicast).
-        let unicast_dest = if self.is_legacy_querier(querier_addr) {
-            Some(querier_addr)
-        } else {
-            None
-        };
-
-        if unicast_dest.is_some() {
+        if self.is_legacy_querier(querier_addr) {
             for question in msg.questions().iter().filter(|q| q.is_class_in_or_any()) {
                 out.add_question_from(question);
             }
             out.update_records_for_legacy_unicast();
             out.set_multicast(false);
-        } else if let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) {
-            // RFC 6762 §6: a record MUST NOT be multicast on an interface
-            // more than once per second. Unicast responses (handled above)
-            // are exempt. Answers to probe queries (proposed records in the
-            // Authority Section) use a shorter 250 ms window instead, so the
-            // prober sees the conflict quickly.
-            let window_millis = if msg.is_probe() {
-                PROBE_DEFENSE_RATE_LIMIT_MILLIS
-            } else {
-                MULTICAST_RATE_LIMIT_MILLIS
-            };
-            dns_registry.apply_multicast_rate_limit(
-                out,
-                Instant::now(),
-                is_ipv4,
-                Duration::from_millis(window_millis),
-            );
-        }
-
-        if out.answers_count() > 0 {
-            debug!("sending response on intf {}", intf.name);
-            if let Err(InternalError::IntfAddrInvalid(intf_addr)) = send_dns_outgoing(
-                out,
-                intf,
-                &sock.pktinfo,
-                self.port,
-                matched_source,
-                unicast_dest,
-            ) {
-                let invalid_intf_addr = HashSet::from([intf_addr]);
-                let _ = self.send_cmd_to_self(Command::InvalidIntfAddrs(invalid_intf_addr));
+            if let Err(e) = unicast::respond(out, intf, sock, querier_addr, dst) {
+                debug!(
+                    "unicast response failed on interface {if_index}: {:?}",
+                    e.kind()
+                );
+                return;
+            }
+        } else {
+            if let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) {
+                // RFC 6762 §6: a record MUST NOT be multicast on an interface
+                // more than once per second. Unicast responses (handled above)
+                // are exempt. Answers to probe queries (proposed records in the
+                // Authority Section) use a shorter 250 ms window instead, so the
+                // prober sees the conflict quickly.
+                let window_millis = if msg.is_probe() {
+                    PROBE_DEFENSE_RATE_LIMIT_MILLIS
+                } else {
+                    MULTICAST_RATE_LIMIT_MILLIS
+                };
+                dns_registry.apply_multicast_rate_limit(
+                    out,
+                    Instant::now(),
+                    is_ipv4,
+                    Duration::from_millis(window_millis),
+                );
             }
 
-            let if_name = intf.name.clone();
-
-            self.increase_counter(Counter::Respond, 1);
-            self.notify_monitors(DaemonEvent::Respond(if_name));
+            if out.answers_count() == 0 {
+                return;
+            }
+            let source = intf
+                .addrs
+                .iter()
+                .find(|addr| valid_ip_on_intf(&querier_ip, addr));
+            if let Err(InternalError::IntfAddrInvalid(addr)) =
+                send_dns_outgoing(out, intf, &sock.pktinfo, self.port, source)
+            {
+                let _ = self.send_cmd_to_self(Command::InvalidIntfAddrs(HashSet::from([addr])));
+                return;
+            }
         }
+        let if_name = intf.name.clone();
+        self.increase_counter(Counter::Respond, 1);
+        self.notify_monitors(DaemonEvent::Respond(if_name));
     }
 
     /// Rebuilds a deferred PTR response using the current registrations.
@@ -4393,7 +4396,7 @@ impl Zeroconf {
 
         let if_name = intf.name.clone();
         debug!("sending delayed response on intf {}", if_name);
-        let send_result = send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None);
+        let send_result = send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None);
 
         if let Err(InternalError::IntfAddrInvalid(intf_addr)) = send_result {
             let invalid_intf_addr = HashSet::from([intf_addr]);
@@ -5896,7 +5899,6 @@ fn send_dns_outgoing(
     sock: &PktInfoUdpSocket,
     port: u16,
     source: Option<&IfAddr>,
-    unicast_dest: Option<SocketAddr>,
 ) -> MyResult<Vec<Vec<u8>>> {
     let if_name = &my_intf.name;
 
@@ -5925,15 +5927,7 @@ fn send_dns_outgoing(
         is_ipv4,
     };
 
-    send_dns_outgoing_impl(
-        out,
-        if_name,
-        my_intf.index,
-        if_addr,
-        sock,
-        config,
-        unicast_dest,
-    )
+    send_dns_outgoing_impl(out, if_name, my_intf.index, if_addr, sock, config)
 }
 
 /// Creates a query for `questions`, with the known answers, to be sent on `intf`.
@@ -5974,7 +5968,6 @@ fn send_dns_outgoing_impl(
     if_addr: &IfAddr,
     sock: &PktInfoUdpSocket,
     config: SendConfig,
-    unicast_dest: Option<SocketAddr>,
 ) -> MyResult<Vec<Vec<u8>>> {
     let qtype = if out.is_query() {
         "query"
@@ -6042,38 +6035,9 @@ fn send_dns_outgoing_impl(
 
     let packet_list = out.to_data_on_wire(config.max_packet_size, config.is_ipv4);
     for packet in packet_list.iter() {
-        match unicast_dest {
-            Some(dest) => unicast_on_intf(packet, if_name, dest, sock),
-            None => multicast_on_intf(packet, if_name, if_index, if_addr, sock, config.port),
-        }
+        multicast_on_intf(packet, if_name, if_index, if_addr, sock, config.port);
     }
     Ok(packet_list)
-}
-
-/// Sends a unicast packet directly to `dest` (used for RFC 6762 §6.7
-/// legacy unicast responses).
-fn unicast_on_intf(packet: &[u8], if_name: &str, dest: SocketAddr, socket: &PktInfoUdpSocket) {
-    let max_size = max_pkt_absolute(dest.is_ipv4());
-    if packet.len() > max_size {
-        debug!("Drop over-sized packet ({} > {max_size})", packet.len());
-        return;
-    }
-
-    let sock_addr = dest.into();
-    match socket.send_to(packet, &sock_addr) {
-        Ok(sz) => trace!(
-            "sent unicast {} bytes on interface {} to {}",
-            sz,
-            if_name,
-            dest
-        ),
-        Err(e) => trace!(
-            "Failed to send unicast to {} via {:?}: {}",
-            dest,
-            if_name,
-            e
-        ),
-    }
 }
 
 /// Sends a multicast packet, and returns the packet bytes.
@@ -6289,7 +6253,7 @@ fn announce_service_on_intf(
             Duration::from_millis(MULTICAST_RATE_LIMIT_MILLIS),
         );
         if out.answers_count() > 0 {
-            let _ = send_dns_outgoing(&out, intf, sock, port, None, None)?;
+            let _ = send_dns_outgoing(&out, intf, sock, port, None)?;
         }
         dns_registry.record_announced(info.get_fullname(), is_ipv4, &announced);
         return Ok(true);
@@ -7875,7 +7839,13 @@ mod tests {
             address,
             interface.clone(),
         ));
-        daemon.send_response(&mut response, &query, index, (address, daemon.port).into());
+        daemon.send_response(
+            &mut response,
+            &query,
+            index,
+            (address, daemon.port).into(),
+            GROUP_ADDR_V4.into(),
+        );
         let packet = response
             .to_data_on_wire(MAX_PKT_DEFAULT, address.is_ipv4())
             .remove(0);
@@ -9213,7 +9183,6 @@ mod tests {
                     max_packet_size: MAX_PKT_DEFAULT,
                     is_ipv4: intf.addr.ip().is_ipv4(),
                 },
-                None,
             )
             .unwrap();
         }
