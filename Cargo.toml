@@ -30,15 +30,10 @@ if-addrs = { version = "0.15", features = ["link-local"] } # get local IP addres
 log = { version = "0.4", optional = true }             # logging
 mio = { version = "1.2", features = ["os-poll", "net"] }  # select/poll sockets
 socket2 = { version = "0.6.3", features = ["all"] }    # socket APIs and interface binding
-socket-pktinfo = "0.4.0"
+# Select the receiving interface for legacy unicast replies on shared sockets.
+socket-pktinfo = { git = "https://github.com/xiaowine/socket-pktinfo", rev = "97b676ef36e4f40e86deb05475011850c7966e10" }
 # support for serde's deserialize/serialize traits
 serde = { version = "1.0.228", features = ["derive"], optional = true }
-
-[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 env_logger = { version = "= 0.11.6", default-features = false, features = ["humantime"] }

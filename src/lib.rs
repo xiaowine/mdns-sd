@@ -133,7 +133,8 @@
 //! - DNS:    [RFC 1035](https://tools.ietf.org/html/rfc1035)
 //!
 //! We focus on the common use cases at first, and currently have the following limitations:
-//! - Only support multicast, not unicast send/recv.
+//! - Legacy unicast replies use the receiving interface on Linux, Android, Apple platforms
+//!   and Windows. Other platforms use system routing. QU alone does not force a unicast reply.
 //! - Only support 32-bit or bigger platforms, not 16-bit platforms.
 //!
 //! # Use logging in tests and examples

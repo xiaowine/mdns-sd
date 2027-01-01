@@ -28,6 +28,8 @@ This implementation is based on the following RFCs:
 
 This is still beta software. We focus on the common use cases at hand. And we tested with some existing common tools (e.g. `Avahi` on Linux, `dns-sd` on MacOS, and `Bonjour` library on iOS) to verify the basic compatibility.
 
+This fork uses [socket-pktinfo](https://github.com/xiaowine/socket-pktinfo/commit/97b676ef36e4f40e86deb05475011850c7966e10) to send legacy unicast replies on the receiving interface on Linux, Android, Apple platforms and Windows. Other platforms retain system routing.
+
 The following table shows how much this implementation is compliant with RFCs regarding major features:
 
 | Feature | RFC section | Compliance | Notes |

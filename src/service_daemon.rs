@@ -4296,7 +4296,7 @@ impl Zeroconf {
             }
             out.update_records_for_legacy_unicast();
             out.set_multicast(false);
-            if let Err(e) = unicast::respond(out, intf, sock, querier_addr, dst) {
+            if let Err(e) = unicast::respond(out, intf, &sock.pktinfo, querier_addr, dst) {
                 debug!(
                     "unicast response failed on interface {if_index}: {:?}",
                     e.kind()

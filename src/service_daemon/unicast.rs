@@ -38,118 +38,34 @@ fn source(intf: &MyIntf, out: &DnsOutgoing, peer: IpAddr, dst: IpAddr) -> Option
 pub(super) fn respond(
     out: &DnsOutgoing,
     intf: &MyIntf,
-    socket: &MyUdpSocket,
+    socket: &PktInfoUdpSocket,
     peer: SocketAddr,
     dst: IpAddr,
 ) -> io::Result<()> {
     let local = source(intf, out, peer.ip(), dst).ok_or(io::ErrorKind::AddrNotAvailable)?;
-    let ipv4 = peer.is_ipv4();
+    let ipv4 = local.is_ipv4();
+    let dest = peer.into();
     let packets = out.to_packets(intf.max_packet_size(ipv4), ipv4);
     for packet in packets {
         if packet.is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        send(socket, packet.as_bytes(), peer, intf.index, local)?;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            windows
+        ))]
+        socket.send_to_with_pktinfo(packet.as_bytes(), &dest, intf.index, Some(local))?;
+        // Preserve system routing only where outbound packet info is unavailable.
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            windows
+        )))]
+        socket.send_to(packet.as_bytes(), &dest)?;
     }
-    Ok(())
-}
-
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple",
-    windows
-))]
-fn send(
-    socket: &MyUdpSocket,
-    packet: &[u8],
-    peer: SocketAddr,
-    index: u32,
-    local: IpAddr,
-) -> io::Result<()> {
-    #[cfg(unix)]
-    use libc::{
-        cmsghdr, in6_pktinfo, in_pktinfo, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO, IP_PKTINFO,
-    };
-    use socket2::{MsgHdr, SockRef};
-    use std::{io::IoSlice, mem::size_of};
-    #[cfg(windows)]
-    use windows_sys::Win32::Networking::WinSock::{
-        CMSGHDR as cmsghdr, IN6_PKTINFO as in6_pktinfo, IN_PKTINFO as in_pktinfo, IPPROTO_IP,
-        IPPROTO_IPV6, IPV6_PKTINFO, IP_PKTINFO,
-    };
-
-    // Index zero would silently re-enable the default route.
-    if index == 0 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    // One native control message. Darwin aligns cmsghdr to 32 bits, Linux
-    // and Winsock to a machine word. Only the IP octets use network order.
-    #[cfg(target_vendor = "apple")]
-    type Length = u32;
-    #[cfg(not(target_vendor = "apple"))]
-    type Length = usize;
-    const HEADER: usize = size_of::<cmsghdr>();
-    const ALIGN: usize = size_of::<Length>();
-    const _: () = assert!(HEADER == ALIGN + 8);
-    #[repr(align(8))]
-    struct Control([u8; 40]);
-    let mut control = Control([0; 40]);
-    let (header, data) = control.0.split_at_mut(HEADER);
-    let (level, kind, size) = match local {
-        IpAddr::V4(ip) => {
-            #[cfg(unix)]
-            {
-                // ipi_ifindex, ipi_spec_dst, unused ipi_addr. Darwin gives
-                // the interface precedence and selects a source on that link.
-                data[..4].copy_from_slice(&index.to_ne_bytes());
-                data[4..8].copy_from_slice(&ip.octets());
-            }
-            #[cfg(windows)]
-            {
-                data[..4].copy_from_slice(&ip.octets());
-                data[4..8].copy_from_slice(&index.to_ne_bytes());
-            }
-            (IPPROTO_IP, IP_PKTINFO, size_of::<in_pktinfo>())
-        }
-        IpAddr::V6(ip) => {
-            data[..16].copy_from_slice(&ip.octets());
-            data[16..20].copy_from_slice(&index.to_ne_bytes());
-            (IPPROTO_IPV6, IPV6_PKTINFO, size_of::<in6_pktinfo>())
-        }
-    };
-    let len = HEADER + size;
-    header[..ALIGN].copy_from_slice(&(len as Length).to_ne_bytes());
-    header[ALIGN..ALIGN + 4].copy_from_slice(&level.to_ne_bytes());
-    header[ALIGN + 4..].copy_from_slice(&kind.to_ne_bytes());
-    let space = (len + ALIGN - 1) / ALIGN * ALIGN;
-    let addr = peer.into();
-    let buffers = [IoSlice::new(packet)];
-    let msg = MsgHdr::new()
-        .with_addr(&addr)
-        .with_buffers(&buffers)
-        .with_control(&control.0[..space]);
-    // mio already owns a duplicate of the listening socket. Borrow it without
-    // cloning descriptors or changing the route of any subsequent datagram.
-    SockRef::from(&socket.mio).sendmsg(&msg, 0)?;
-    Ok(())
-}
-
-// Retain the original routing behavior on targets with other ancillary ABIs.
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple",
-    windows
-)))]
-fn send(
-    socket: &MyUdpSocket,
-    packet: &[u8],
-    peer: SocketAddr,
-    _: u32,
-    _: IpAddr,
-) -> io::Result<()> {
-    socket.pktinfo.send_to(packet, &peer.into())?;
     Ok(())
 }
 
